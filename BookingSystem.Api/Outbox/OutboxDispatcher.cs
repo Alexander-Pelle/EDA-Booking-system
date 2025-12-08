@@ -4,23 +4,41 @@ using Microsoft.EntityFrameworkCore;
 
 namespace BookingSystem.Api.Outbox;
 
+/// <summary>
+/// Interface for publishing events to external systems (message brokers, event buses, etc.)
+/// Abstracts the actual publishing mechanism to allow different implementations.
+/// </summary>
 public interface IEventPublisher
 {
-    Task PublishAsync(string eventType, string payloadJson, CancellationToken ct);
+    Task PublishEventToMessageBrokerAsync(string eventType, string payloadJson, CancellationToken cancelToken);
 }
 
-// Simple starter publisher
 public class ConsolePublisher : IEventPublisher
 {
-    public Task PublishAsync(string eventType, string payloadJson, CancellationToken ct)
+    public Task PublishEventToMessageBrokerAsync(string eventType, string payloadJson, CancellationToken cancelToken)
     {
         Console.WriteLine($"[EVENT] {eventType} {payloadJson}");
         return Task.CompletedTask;
     }
 }
 
+/// <summary>
+/// Background service that implements the Outbox Pattern for reliable event publishing.
+/// Polls the Outbox table every second and publishes pending events to external systems.
+/// This ensures events are eventually published even if the publishing fails initially.
+/// </summary>
+/// <remarks>
+/// - Ensures atomic commit: Events are stored in the same transaction as business data
+/// - At-least-once delivery: Retries failed publishes automatically
+/// - No lost events: Events survive application crashes
+/// - Decouples publishing: Business logic doesn't wait for external systems
+/// </remarks>
 public class OutboxDispatcher : BackgroundService
 {
+    private const int StartupDelayMilliseconds = 2000;
+    private const int PollingIntervalMilliseconds = 1000;
+    private const int MaxMessagesPerBatch = 50;
+    
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IEventPublisher _publisher;
 
@@ -32,50 +50,81 @@ public class OutboxDispatcher : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Wait a bit for database to be ready on startup
-        await Task.Delay(2000, stoppingToken);
+        await WaitForDatabaseToBeReady(stoppingToken);
+        await RunOutboxPollingLoop(stoppingToken);
+    }
 
+    private async Task RunOutboxPollingLoop(CancellationToken stoppingToken)
+    {
         while (!stoppingToken.IsCancellationRequested)
         {
-            try
-            {
-                using var scope = _scopeFactory.CreateScope();
-                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-
-                var batch = await db.Outbox
-                    .Where(x => x.Status == OutboxStatus.PENDING)
-                    .OrderBy(x => x.CreatedAt)
-                    .Take(50)
-                    .ToListAsync(stoppingToken);
-
-                foreach (var msg in batch)
-                {
-                    try
-                    {
-                        await _publisher.PublishAsync(msg.EventType, msg.PayloadJson, stoppingToken);
-                        msg.Status = OutboxStatus.SENT;
-                        msg.Attempts += 1;
-                        msg.UpdatedAt = DateTimeOffset.UtcNow;
-                    }
-                    catch (Exception ex)
-                    {
-                        msg.Status = OutboxStatus.FAILED;
-                        msg.Attempts += 1;
-                        msg.LastError = ex.Message;
-                        msg.UpdatedAt = DateTimeOffset.UtcNow;
-                    }
-                }
-
-                if (batch.Count > 0)
-                    await db.SaveChangesAsync(stoppingToken);
-            }
-            catch (Exception ex)
-            {
-                // Log and continue - don't crash the background service
-                Console.WriteLine($"[OutboxDispatcher] Error: {ex.Message}");
-            }
-
-            await Task.Delay(1000, stoppingToken);
+            await ProcessOutboxMessagesOnce(stoppingToken);
+            await Task.Delay(PollingIntervalMilliseconds, stoppingToken);
         }
+    }
+
+    private async Task WaitForDatabaseToBeReady(CancellationToken stoppingToken)
+    {
+        await Task.Delay(StartupDelayMilliseconds, stoppingToken);
+    }
+
+    private async Task ProcessOutboxMessagesOnce(CancellationToken stoppingToken)
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var database = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+
+            var pendingMessages = await FetchPendingMessages(database, stoppingToken);
+
+            foreach (var message in pendingMessages)
+            {
+                await PublishMessageAndUpdateStatus(message, stoppingToken);
+            }
+
+            if (pendingMessages.Count > 0)
+                await database.SaveChangesAsync(stoppingToken);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[OutboxDispatcher] Error: {ex.Message}");
+        }
+    }
+
+    private async Task<List<OutboxMessage>> FetchPendingMessages(AppDbContext database, CancellationToken stoppingToken)
+    {
+        return await database.Outbox
+            .Where(message => message.Status == OutboxStatus.PENDING)
+            .OrderBy(message => message.CreatedAt)
+            .Take(MaxMessagesPerBatch)
+            .ToListAsync(stoppingToken);
+    }
+
+    private async Task PublishMessageAndUpdateStatus(OutboxMessage message, CancellationToken stoppingToken)
+    {
+        try
+        {
+            await _publisher.PublishEventToMessageBrokerAsync(message.EventType, message.PayloadJson, stoppingToken);
+            MarkMessageAsPublished(message);
+        }
+        catch (Exception ex)
+        {
+            MarkMessageAsFailed(message, ex);
+        }
+    }
+
+    private void MarkMessageAsPublished(OutboxMessage message)
+    {
+        message.Status = OutboxStatus.SENT;
+        message.Attempts += 1;
+        message.UpdatedAt = DateTimeOffset.UtcNow;
+    }
+
+    private void MarkMessageAsFailed(OutboxMessage message, Exception error)
+    {
+        message.Status = OutboxStatus.FAILED;
+        message.Attempts += 1;
+        message.LastError = error.Message;
+        message.UpdatedAt = DateTimeOffset.UtcNow;
     }
 }

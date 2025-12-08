@@ -79,7 +79,7 @@ public class BookingsController : ControllerBase
 
             // Caches the response for future duplicate requests
             if (!string.IsNullOrWhiteSpace(idempotencyKey))
-                await _idem.StoreResponseAsync(idempotencyKey, 201, response, ct);
+                await _idem.CacheResponseForIdempotencyKeyAsync(idempotencyKey, 201, response, ct);
 
             // Return 201 Created with Location header pointing to the timeline endpoint
             return CreatedAtAction(nameof(GetTimeline), new { bookingId = booking.Id }, response);
@@ -154,7 +154,7 @@ public class BookingsController : ControllerBase
 
             // Cache the response for future duplicate requests
             if (!string.IsNullOrWhiteSpace(idempotencyKey))
-                await _idem.StoreResponseAsync(idempotencyKey, 200, response, ct);
+                await _idem.CacheResponseForIdempotencyKeyAsync(idempotencyKey, 200, response, ct);
 
             return Ok(response);
         }

@@ -7,56 +7,92 @@ using Microsoft.EntityFrameworkCore;
 
 namespace BookingSystem.Api.Idempotency;
 
+/// <summary>
+/// Prevents duplicate operations by caching responses for idempotency keys.
+/// When clients retry requests (due to network failures, timeouts, etc.), 
+/// this service ensures the same result is returned without re-executing the operation.
+/// </summary>
 public class IdempotencyService
 {
-    private readonly AppDbContext _db;
+    private readonly AppDbContext _database;
 
-    public IdempotencyService(AppDbContext db) => _db = db;
+    public IdempotencyService(AppDbContext database) => _database = database;
 
-    public static string HashBody(object body)
+    /// <summary>
+    /// Creates a SHA256 hash of the request body to detect if the same idempotency key
+    /// is being reused with different data (which is an error).
+    /// </summary>
+    public static string ComputeRequestBodyHash(object requestBody)
     {
-        var json = JsonSerializer.Serialize(body, new JsonSerializerOptions { WriteIndented = false });
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(json));
-        return Convert.ToHexString(bytes).ToLowerInvariant();
+        var jsonString = JsonSerializer.Serialize(requestBody, new JsonSerializerOptions { WriteIndented = false });
+        var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(jsonString));
+        return Convert.ToHexString(hashBytes).ToLowerInvariant();
     }
 
+    /// <summary>
+    /// Checks if this idempotency key was already processed and returns the cached response.
+    /// If it's a new key, registers it in the database and returns null (meaning: process the request).
+    /// Throws exceptions if the key is being misused (different route or different request body).
+    /// </summary>
     public async Task<(int statusCode, string bodyJson)?> TryGetCachedResponseAsync(
-        string key, string route, object body, CancellationToken ct)
+        string idempotencyKey, string route, object requestBody, CancellationToken cancelToken)
     {
-        var reqHash = HashBody(body);
-        var record = await _db.IdempotencyKeys.SingleOrDefaultAsync(x => x.Key == key, ct);
+        var requestHash = ComputeRequestBodyHash(requestBody);
+        var existingRecord = await _database.IdempotencyKeys
+            .SingleOrDefaultAsync(record => record.Key == idempotencyKey, cancelToken);
 
-        if (record is null)
+        if (existingRecord is null)
         {
-            _db.IdempotencyKeys.Add(new IdempotencyRecord
-            {
-                Key = key,
-                Route = route,
-                RequestHash = reqHash
-            });
-            await _db.SaveChangesAsync(ct);
+            await RegisterNewIdempotencyKey(idempotencyKey, route, requestHash, cancelToken);
             return null;
         }
 
+        ValidateIdempotencyKeyIsUsedCorrectly(existingRecord, route, requestHash);
+
+        return GetCachedResponseIfAvailable(existingRecord);
+    }
+
+    private async Task RegisterNewIdempotencyKey(string key, string route, string requestHash, CancellationToken cancelToken)
+    {
+        _database.IdempotencyKeys.Add(new IdempotencyRecord
+        {
+            Key = key,
+            Route = route,
+            RequestHash = requestHash
+        });
+        await _database.SaveChangesAsync(cancelToken);
+    }
+
+    private void ValidateIdempotencyKeyIsUsedCorrectly(IdempotencyRecord record, string route, string requestHash)
+    {
         if (!string.Equals(record.Route, route, StringComparison.Ordinal))
             throw new InvalidOperationException("Idempotency key used for different route");
 
-        if (!string.Equals(record.RequestHash, reqHash, StringComparison.Ordinal))
+        if (!string.Equals(record.RequestHash, requestHash, StringComparison.Ordinal))
             throw new ArgumentException("Idempotency key reused with different request body");
+    }
 
+    private (int statusCode, string bodyJson)? GetCachedResponseIfAvailable(IdempotencyRecord record)
+    {
         if (record.ResponseStatusCode.HasValue && record.ResponseBodyJson is not null)
             return (record.ResponseStatusCode.Value, record.ResponseBodyJson);
 
         return null;
     }
 
-    public async Task StoreResponseAsync(string key, int statusCode, object response, CancellationToken ct)
+    /// <summary>
+    /// Caches the HTTP response for this idempotency key so future duplicate requests
+    /// can return the same response without re-executing the operation.
+    /// </summary>
+    public async Task CacheResponseForIdempotencyKeyAsync(string idempotencyKey, int statusCode, object responseBody, CancellationToken cancelToken)
     {
-        var record = await _db.IdempotencyKeys.SingleOrDefaultAsync(x => x.Key == key, ct);
-        if (record is null) return;
+        var existingRecord = await _database.IdempotencyKeys
+            .SingleOrDefaultAsync(record => record.Key == idempotencyKey, cancelToken);
+        
+        if (existingRecord is null) return;
 
-        record.ResponseStatusCode = statusCode;
-        record.ResponseBodyJson = JsonSerializer.Serialize(response);
-        await _db.SaveChangesAsync(ct);
+        existingRecord.ResponseStatusCode = statusCode;
+        existingRecord.ResponseBodyJson = JsonSerializer.Serialize(responseBody);
+        await _database.SaveChangesAsync(cancelToken);
     }
 }
